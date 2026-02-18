@@ -3,7 +3,10 @@ namespace WebApp.Api.Models;
 public record ChatRequest
 {
     public required string Message { get; init; }
-    public string? ConversationId { get; init; }
+    /// <summary>
+    /// Thread ID for continuing an existing conversation (Classic Foundry v1 Threads API).
+    /// </summary>
+    public string? ThreadId { get; init; }
     /// <summary>
     /// Base64-encoded image data URIs (e.g., data:image/png;base64,iVBORw0KG...)
     /// Images are sent inline with the message, no file upload needed.
@@ -14,23 +17,6 @@ public record ChatRequest
     /// Supports documents like PDF, DOCX, TXT, etc.
     /// </summary>
     public List<FileAttachment>? FileDataUris { get; init; }
-    /// <summary>
-    /// MCP tool approval response (for resuming after approval request).
-    /// </summary>
-    public McpApprovalResponse? McpApproval { get; init; }
-    /// <summary>
-    /// Response ID to continue from (for MCP approval flow).
-    /// </summary>
-    public string? PreviousResponseId { get; init; }
-}
-
-/// <summary>
-/// Represents a user's approval/rejection decision for an MCP tool call.
-/// </summary>
-public record McpApprovalResponse
-{
-    public required string ApprovalRequestId { get; init; }
-    public required bool Approved { get; init; }
 }
 
 /// <summary>

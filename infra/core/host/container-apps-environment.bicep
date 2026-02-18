@@ -3,6 +3,9 @@ param location string
 param tags object
 param logAnalyticsWorkspaceId string
 
+@description('Subnet ID for Container Apps Environment VNet integration (optional)')
+param infrastructureSubnetId string = ''
+
 resource containerAppsEnvironment 'Microsoft.App/managedEnvironments@2023-05-01' = {
   name: name
   location: location
@@ -15,6 +18,10 @@ resource containerAppsEnvironment 'Microsoft.App/managedEnvironments@2023-05-01'
         sharedKey: listKeys(logAnalyticsWorkspaceId, '2022-10-01').primarySharedKey
       }
     }
+    vnetConfiguration: !empty(infrastructureSubnetId) ? {
+      internal: false
+      infrastructureSubnetId: infrastructureSubnetId
+    } : null
   }
 }
 

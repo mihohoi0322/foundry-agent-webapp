@@ -27,13 +27,20 @@ $imageTag = "deploy-$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
 $imageName = "$acrName.azurecr.io/web:$imageTag"
 
 # Check Docker availability
+# Check if ACR cloud build is forced (e.g., when Docker Desktop can't reach MCR)
+$forceAcrBuild = (azd env get-value USE_ACR_BUILD 2>$null) -eq 'true'
+
 $dockerAvailable = $false
-if (Get-Command docker -EA SilentlyContinue) {
+if (-not $forceAcrBuild -and (Get-Command docker -EA SilentlyContinue)) {
     $dockerVersion = docker version --format '{{.Server.Version}}' 2>$null
     if ($LASTEXITCODE -eq 0 -and $dockerVersion) {
         $dockerAvailable = $true
         Write-Host "[OK] Docker v$dockerVersion" -ForegroundColor Green
     }
+}
+
+if ($forceAcrBuild) {
+    Write-Host "[OK] USE_ACR_BUILD=true: Using ACR cloud build" -ForegroundColor Yellow
 }
 
 $projectRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
@@ -54,12 +61,40 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Docker push failed" }
     } else {
         Write-Host "Using ACR cloud build (3-5 min)..." -ForegroundColor Yellow
-        # Use --no-logs to avoid Azure CLI encoding issues on Windows with unicode characters (checkmarks)
-        $buildResult = az acr build --registry $acrName --image "web:$imageTag" `
-            --build-arg ENTRA_SPA_CLIENT_ID=$clientId `
-            --build-arg ENTRA_TENANT_ID=$tenantId `
-            --file deployment/docker/frontend.Dockerfile . `
-            --no-logs --only-show-errors --output json 2>&1
+
+        # When running via Windows pwsh.exe invoked from WSL, $projectRoot is a UNC path
+        # (\\wsl.localhost\Ubuntu-24.04\...) which Windows az CLI cannot use as build context.
+        # Use wslpath to reliably convert it to a Linux path, then call az via WSL.
+        $wslLinuxPath = $null
+        if ($projectRoot -match '^\\\\wsl') {
+            # Convert UNC path → Linux path via wslpath
+            $escaped = $projectRoot -replace '\\', '/'
+            $wslLinuxPath = (wsl wslpath -u $escaped 2>&1).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslLinuxPath)) {
+                # Fallback: split on \ and skip \\wsl.localhost\<distro>
+                $parts = $projectRoot.TrimStart('\') -split '\\'
+                # parts: wsl.localhost, Ubuntu-24.04, home, ...
+                $wslLinuxPath = '/' + ($parts[2..($parts.Length-1)] -join '/')
+            }
+            Write-Host "[OK] WSL filesystem detected, using WSL az CLI (path: $wslLinuxPath)" -ForegroundColor Yellow
+        }
+
+        if ($wslLinuxPath) {
+            # Run az acr build via WSL to avoid UNC path limitations
+            $buildResult = wsl -- az acr build --registry $acrName --image "web:$imageTag" `
+                --build-arg "ENTRA_SPA_CLIENT_ID=$clientId" `
+                --build-arg "ENTRA_TENANT_ID=$tenantId" `
+                --file "deployment/docker/frontend.Dockerfile" `
+                --no-logs --only-show-errors --output json `
+                $wslLinuxPath 2>&1
+        } else {
+            # Use --no-logs to avoid Azure CLI encoding issues on Windows with unicode characters (checkmarks)
+            $buildResult = az acr build --registry $acrName --image "web:$imageTag" `
+                --build-arg ENTRA_SPA_CLIENT_ID=$clientId `
+                --build-arg ENTRA_TENANT_ID=$tenantId `
+                --file deployment/docker/frontend.Dockerfile . `
+                --no-logs --only-show-errors --output json 2>&1
+        }
         
         if ($LASTEXITCODE -ne 0) { 
             Write-Host "Build output: $buildResult" -ForegroundColor Red

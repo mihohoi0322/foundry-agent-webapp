@@ -16,6 +16,9 @@ param aiAgentEndpoint string = ''
 @description('AI Agent ID (configured via azd env set AI_AGENT_ID)')
 param aiAgentId string = ''
 
+@description('AI Foundry VNet resource ID for bidirectional peering (set by azd env set AI_FOUNDRY_VNET_ID)')
+param aiFoundryVnetId string = ''
+
 @description('Entra ID Client ID (set by azd hook)')
 param entraSpaClientId string = ''
 
@@ -43,7 +46,7 @@ resource rg 'Microsoft.Resources/resourceGroups@2021-04-01' = {
   tags: tags
 }
 
-// Deploy infrastructure (ACR + Container Apps Environment)
+// Deploy infrastructure (ACR + Container Apps Environment + VNet)
 module infrastructure 'main-infrastructure.bicep' = {
   name: 'infrastructure'
   scope: rg
@@ -51,6 +54,7 @@ module infrastructure 'main-infrastructure.bicep' = {
     location: location
     tags: tags
     resourceToken: resourceToken
+    aiFoundryVnetId: aiFoundryVnetId
   }
 }
 
@@ -78,6 +82,7 @@ module app 'main-app.bicep' = {
 output AZURE_CONTAINER_REGISTRY_ENDPOINT string = infrastructure.outputs.containerRegistryLoginServer
 output AZURE_CONTAINER_REGISTRY_NAME string = infrastructure.outputs.containerRegistryName
 output AZURE_CONTAINER_APPS_ENVIRONMENT_ID string = infrastructure.outputs.containerAppsEnvironmentId
+output AZURE_VNET_ID string = infrastructure.outputs.vnetId
 output AZURE_RESOURCE_GROUP_NAME string = rg.name
 output AZURE_CONTAINER_APP_NAME string = app.outputs.webAppName
 output WEB_ENDPOINT string = app.outputs.webEndpoint

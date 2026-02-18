@@ -1,6 +1,8 @@
 #!/usr/bin/env pwsh
-# Get agents from an Azure AI Foundry project (handles pagination)
-# Returns: Array of agent objects with properties: name, id, versions, etc.
+# Get agents from an Azure AI Foundry resource using new Foundry v1 API (May 2025+)
+# Endpoint format: https://{resource}.services.ai.azure.com/api/projects/{project}
+# Token audience: https://ai.azure.com/
+# Returns: Array of agent objects with properties: id, name, model, etc.
 
 param(
     [Parameter(Mandatory=$true)][string]$ProjectEndpoint,
@@ -11,29 +13,31 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # Get access token if not provided
+# New Foundry v1 (May 2025+) uses https://ai.azure.com/ audience
 if ([string]::IsNullOrWhiteSpace($AccessToken)) {
     $tokenData = az account get-access-token --resource 'https://ai.azure.com' 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { throw "Failed to get access token" }
     $AccessToken = ($tokenData | ConvertFrom-Json).accessToken
 }
 
-# List agents with pagination
+# List agents with pagination using new Foundry endpoint
+# Endpoint format: https://{resource}.services.ai.azure.com/api/projects/{project}/assistants?api-version=2025-05-01
 $allAgents = @()
 $afterCursor = $null
 $hasMore = $true
 
 while ($hasMore) {
-    $url = "$ProjectEndpoint/agents?api-version=2025-11-15-preview"
+    $url = "$ProjectEndpoint/assistants?api-version=2025-05-01"
     if ($afterCursor) {
         $url += "&after=$([System.Web.HttpUtility]::UrlEncode($afterCursor))"
     }
-    
+
     try {
         $response = Invoke-RestMethod -Uri $url -Headers @{ Authorization = "Bearer $AccessToken" }
     } catch {
         throw "API request failed: $_"
     }
-    
+
     if ($response.data) { $allAgents += $response.data }
     $hasMore = $response.has_more -eq $true
     $afterCursor = $response.last_id

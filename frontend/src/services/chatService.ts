@@ -122,20 +122,20 @@ export class ChatService {
    * Construct request body for chat API.
    * 
    * @param message - User message text
-   * @param conversationId - Current conversation ID (null for new conversations)
+   * @param threadId - Current thread ID (null for new threads)
    * @param imageDataUris - Array of base64 data URIs for images
    * @param fileDataUris - Array of file attachments with metadata
    * @returns Request body object
    */
   private constructRequestBody(
     message: string,
-    conversationId: string | null,
+    threadId: string | null,
     imageDataUris: string[],
     fileDataUris: Array<{ dataUri: string; fileName: string; mimeType: string }>
   ): Record<string, any> {
     return {
       message,
-      conversationId,
+      threadId,
       imageDataUris: imageDataUris.length > 0 ? imageDataUris : undefined,
       fileDataUris: fileDataUris.length > 0 ? fileDataUris : undefined,
     };
@@ -182,7 +182,7 @@ export class ChatService {
    * Orchestrates authentication, file conversion, optimistic UI updates, and streaming.
    * 
    * @param messageText - The user's message text
-   * @param currentConversationId - Current conversation ID (null for new conversations)
+   * @param currentThreadId - Current thread ID (null for new conversations)
    * @param files - Optional array of files to attach (images and documents)
    * @throws {Error} If authentication fails or API request fails
    * 
@@ -192,7 +192,7 @@ export class ChatService {
    */
   async sendMessage(
     messageText: string,
-    currentConversationId: string | null,
+    currentThreadId: string | null,
     files?: File[]
   ): Promise<void> {
     if (this.currentStreamAbort) {
@@ -224,7 +224,7 @@ export class ChatService {
       this.dispatch({ type: 'CHAT_ADD_ASSISTANT_MESSAGE', messageId: assistantMessageId });
       this.dispatch({
         type: 'CHAT_START_STREAM',
-        conversationId: currentConversationId || undefined,
+        conversationId: currentThreadId || undefined,
         messageId: assistantMessageId,
       });
 
@@ -233,7 +233,7 @@ export class ChatService {
 
       const requestBody = this.constructRequestBody(
         messageText,
-        currentConversationId,
+        currentThreadId,
         imageDataUris,
         fileDataUris
       );
@@ -250,7 +250,7 @@ export class ChatService {
         1000
       );
 
-      await this.processStream(response, assistantMessageId, currentConversationId);
+      await this.processStream(response, assistantMessageId, currentThreadId);
       this.currentStreamAbort = undefined;
       this.streamCancelled = false;
     } catch (error) {
@@ -267,7 +267,7 @@ export class ChatService {
         : createAppError(
             error,
             getErrorCodeFromMessage(error),
-            () => this.sendMessage(messageText, currentConversationId, files)
+            () => this.sendMessage(messageText, currentThreadId, files)
           );
 
       this.dispatch({ type: 'CHAT_ERROR', error: appError });
@@ -287,7 +287,7 @@ export class ChatService {
   private async processStream(
     response: Response,
     messageId: string,
-    currentConversationId: string | null
+    currentThreadId: string | null
   ): Promise<void> {
     const reader = response.body?.getReader();
     const decoder = new TextDecoder();
@@ -301,7 +301,7 @@ export class ChatService {
       throw error;
     }
 
-    let newConversationId = currentConversationId;
+    let newThreadId = currentThreadId;
     let lastChunkContent: string | undefined;
     let buffer = '';
 
@@ -335,12 +335,12 @@ export class ChatService {
           }
 
           switch (event.type) {
-            case 'conversationId':
-              if (!newConversationId) {
-                newConversationId = event.data.conversationId;
+            case 'threadId':
+              if (!newThreadId) {
+                newThreadId = event.data.threadId;
                 this.dispatch({
                   type: 'CHAT_START_STREAM',
-                  conversationId: event.data.conversationId,
+                  conversationId: event.data.threadId,
                   messageId,
                 });
               }
@@ -363,17 +363,6 @@ export class ChatService {
                   type: 'CHAT_STREAM_ANNOTATIONS',
                   messageId,
                   annotations: event.data.annotations,
-                });
-              }
-              break;
-
-            case 'mcpApprovalRequest':
-              if (event.data.approvalRequest) {
-                this.dispatch({
-                  type: 'CHAT_MCP_APPROVAL_REQUEST',
-                  messageId,
-                  approvalRequest: event.data.approvalRequest,
-                  previousResponseId: newConversationId,
                 });
               }
               break;
@@ -414,7 +403,7 @@ export class ChatService {
           ? error
           : createAppError(
               new Error(
-                `Stream processing failed: ${error instanceof Error ? error.message : String(error)} (Conversation: ${currentConversationId}, Message: ${messageId})`
+                `Stream processing failed: ${error instanceof Error ? error.message : String(error)} (Thread: ${currentThreadId}, Message: ${messageId})`
               ),
               'STREAM'
             );
@@ -426,73 +415,6 @@ export class ChatService {
       } catch {
         // Reader may already be released
       }
-    }
-  }
-
-  /**
-   * Send approval response for an MCP tool call.
-   * 
-   * @param approvalRequestId - ID of the approval request
-   * @param approved - Whether the tool call was approved
-   * @param previousResponseId - Response ID to continue from
-   * @param conversationId - Current conversation ID
-   */
-  async sendMcpApproval(
-    approvalRequestId: string,
-    approved: boolean,
-    previousResponseId: string,
-    conversationId: string
-  ): Promise<void> {
-    try {
-      const token = await this.ensureAuthToken();
-
-      const assistantMessageId = Date.now().toString();
-      this.dispatch({ type: 'CHAT_ADD_ASSISTANT_MESSAGE', messageId: assistantMessageId });
-      this.dispatch({
-        type: 'CHAT_START_STREAM',
-        conversationId,
-        messageId: assistantMessageId,
-      });
-
-      this.currentStreamAbort = new AbortController();
-      this.streamCancelled = false;
-
-      const requestBody = {
-        message: approved ? 'Approved' : 'Rejected',
-        conversationId,
-        previousResponseId,
-        mcpApproval: {
-          approvalRequestId,
-          approved,
-        },
-      };
-
-      const response = await retryWithBackoff(
-        async () =>
-          this.initiateStream(
-            `${this.apiUrl}/chat/stream`,
-            token,
-            requestBody,
-            this.currentStreamAbort!.signal
-          ),
-        3,
-        1000
-      );
-
-      await this.processStream(response, assistantMessageId, conversationId);
-      this.currentStreamAbort = undefined;
-      this.streamCancelled = false;
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        return;
-      }
-
-      const appError: AppError = isAppError(error)
-        ? error
-        : createAppError(error, getErrorCodeFromMessage(error));
-
-      this.dispatch({ type: 'CHAT_ERROR', error: appError });
-      throw error;
     }
   }
 

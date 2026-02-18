@@ -169,8 +169,7 @@ app.MapGet("/api/health", (HttpContext context) =>
 .RequireAuthorization(ScopePolicyName)
 .WithName("GetHealth");
 
-// Streaming Chat endpoint: Streams agent response via SSE (conversationId → chunks → usage → done)
-// Supports MCP tool approval flow with previousResponseId and mcpApproval parameters
+// Streaming Chat endpoint: Streams agent response via SSE (threadId → chunks → usage → done)
 app.MapPost("/api/chat/stream", async (
     ChatRequest request,
     AgentFrameworkService agentService,
@@ -184,20 +183,18 @@ app.MapPost("/api/chat/stream", async (
         httpContext.Response.Headers.Append("Cache-Control", "no-cache");
         httpContext.Response.Headers.Append("Connection", "keep-alive");
 
-        var conversationId = request.ConversationId
+        var threadId = request.ThreadId
             ?? await agentService.CreateConversationAsync(request.Message, cancellationToken);
 
-        await WriteConversationIdEvent(httpContext.Response, conversationId, cancellationToken);
+        await WriteThreadIdEvent(httpContext.Response, threadId, cancellationToken);
 
         var startTime = DateTime.UtcNow;
 
         await foreach (var chunk in agentService.StreamMessageAsync(
-            conversationId,
+            threadId,
             request.Message,
             request.ImageDataUris,
             request.FileDataUris,
-            request.PreviousResponseId,
-            request.McpApproval,
             cancellationToken))
         {
             if (chunk.IsText && chunk.TextDelta != null)
@@ -207,10 +204,6 @@ app.MapPost("/api/chat/stream", async (
             else if (chunk.HasAnnotations && chunk.Annotations != null)
             {
                 await WriteAnnotationsEvent(httpContext.Response, chunk.Annotations, cancellationToken);
-            }
-            else if (chunk.IsMcpApprovalRequest && chunk.McpApprovalRequest != null)
-            {
-                await WriteMcpApprovalRequestEvent(httpContext.Response, chunk.McpApprovalRequest, cancellationToken);
             }
         }
 
@@ -255,10 +248,10 @@ app.MapPost("/api/chat/stream", async (
 .RequireAuthorization(ScopePolicyName)
 .WithName("StreamChatMessage");
 
-static async Task WriteConversationIdEvent(HttpResponse response, string conversationId, CancellationToken ct)
+static async Task WriteThreadIdEvent(HttpResponse response, string threadId, CancellationToken ct)
 {
     await response.WriteAsync(
-        $"data: {{\"type\":\"conversationId\",\"conversationId\":\"{conversationId}\"}}\n\n",
+        $"data: {{\"type\":\"threadId\",\"threadId\":\"{threadId}\"}}\n\n",
         ct);
     await response.Body.FlushAsync(ct);
 }
@@ -286,23 +279,6 @@ static async Task WriteAnnotationsEvent(HttpResponse response, List<WebApp.Api.M
             endIndex = a.EndIndex,
             quote = a.Quote
         })
-    });
-    await response.WriteAsync($"data: {json}\n\n", ct);
-    await response.Body.FlushAsync(ct);
-}
-
-static async Task WriteMcpApprovalRequestEvent(HttpResponse response, WebApp.Api.Models.McpApprovalRequest approval, CancellationToken ct)
-{
-    var json = System.Text.Json.JsonSerializer.Serialize(new
-    {
-        type = "mcpApprovalRequest",
-        approvalRequest = new
-        {
-            id = approval.Id,
-            toolName = approval.ToolName,
-            serverLabel = approval.ServerLabel,
-            arguments = approval.Arguments
-        }
     });
     await response.WriteAsync($"data: {json}\n\n", ct);
     await response.Body.FlushAsync(ct);

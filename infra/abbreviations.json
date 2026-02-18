@@ -3,5 +3,6 @@
   "containerRegistryRegistries": "cr",
   "appManagedEnvironments": "cae-",
   "appContainerApps": "ca-",
-  "operationalInsightsWorkspaces": "law-"
+  "operationalInsightsWorkspaces": "law-",
+  "networkVirtualNetworks": "vnet-"
 }

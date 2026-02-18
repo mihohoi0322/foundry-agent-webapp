@@ -22,6 +22,9 @@
     },
     "aiAgentId": {
       "value": "${AI_AGENT_ID=}"
+    },
+    "aiFoundryVnetId": {
+      "value": "${AI_FOUNDRY_VNET_ID=}"
     }
   }
 }

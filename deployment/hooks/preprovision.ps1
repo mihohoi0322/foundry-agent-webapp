@@ -121,14 +121,10 @@ if ([string]::IsNullOrWhiteSpace($existingEndpoint)) {
     
     Write-Host "[OK] Using AI Foundry resource: $($selected.name)" -ForegroundColor Green
     
-    # Get first project
-    $projectsUrl = "https://management.azure.com$($selected.id)/projects?api-version=2025-04-01-preview"
-    $projects = az rest --method get --url $projectsUrl --query "value" 2>$null | ConvertFrom-Json
-    if (-not $projects -or $projects.Count -eq 0) {
-        Write-Host "[ERROR] No projects found. Create one at https://ai.azure.com" -ForegroundColor Red
-        exit 1
-    }
-    $projectName = $projects[0].name.Split('/')[-1]
+    # New Foundry v1 (May 2025+): endpoint is https://{resource}.services.ai.azure.com/api/projects/{project}
+    # Default project name is 'proj-default' unless overridden by AI_FOUNDRY_PROJECT_NAME
+    $projectName = (azd env get-value AI_FOUNDRY_PROJECT_NAME 2>&1) | Where-Object { $_ -notmatch 'ERROR' } | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($projectName)) { $projectName = 'proj-default' }
     
     $aiEndpoint = "https://$($selected.name).services.ai.azure.com/api/projects/$projectName"
     azd env set AI_FOUNDRY_RESOURCE_GROUP $selected.resourceGroup
@@ -147,14 +143,15 @@ if ([string]::IsNullOrWhiteSpace($agentId)) {
     try {
         $agents = & "$PSScriptRoot/modules/Get-AIFoundryAgents.ps1" -ProjectEndpoint $aiEndpoint
         if ($agents -and $agents.Count -gt 0) {
-            $agentId = $agents[0].name
+            # v1 Classic: agent ID is the assistant ID (asst_xxxx format)
+            $agentId = $agents[0].id
             azd env set AI_AGENT_ID $agentId
             Write-Host "[OK] Agent: $agentId" -ForegroundColor Green
         }
     } catch { }
 }
 if ([string]::IsNullOrWhiteSpace($agentId)) {
-    Write-Host "[ERROR] AI_AGENT_ID required. Run: azd env set AI_AGENT_ID <name>" -ForegroundColor Red
+    Write-Host "[ERROR] AI_AGENT_ID required. Run: azd env set AI_AGENT_ID <asst_xxxx>" -ForegroundColor Red
     exit 1
 }
 

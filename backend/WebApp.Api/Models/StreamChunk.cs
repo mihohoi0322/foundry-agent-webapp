@@ -12,14 +12,9 @@ public record StreamChunk
     public string? TextDelta { get; init; }
     
     /// <summary>
-    /// Annotations/citations extracted from the response. Null if this chunk contains text or approval request.
+    /// Annotations/citations extracted from the response. Null if this chunk contains text.
     /// </summary>
     public List<AnnotationInfo>? Annotations { get; init; }
-    
-    /// <summary>
-    /// MCP tool approval request. Null if this chunk contains text or annotations.
-    /// </summary>
-    public McpApprovalRequest? McpApprovalRequest { get; init; }
     
     /// <summary>
     /// Creates a text delta chunk.
@@ -32,11 +27,6 @@ public record StreamChunk
     public static StreamChunk WithAnnotations(List<AnnotationInfo> annotations) => new() { Annotations = annotations };
     
     /// <summary>
-    /// Creates an MCP approval request chunk.
-    /// </summary>
-    public static StreamChunk McpApproval(McpApprovalRequest request) => new() { McpApprovalRequest = request };
-    
-    /// <summary>
     /// Whether this chunk contains text content.
     /// </summary>
     public bool IsText => TextDelta != null;
@@ -45,20 +35,4 @@ public record StreamChunk
     /// Whether this chunk contains annotations.
     /// </summary>
     public bool HasAnnotations => Annotations != null && Annotations.Count > 0;
-    
-    /// <summary>
-    /// Whether this chunk contains an MCP approval request.
-    /// </summary>
-    public bool IsMcpApprovalRequest => McpApprovalRequest != null;
-}
-
-/// <summary>
-/// Represents an MCP tool call requiring user approval.
-/// </summary>
-public record McpApprovalRequest
-{
-    public required string Id { get; init; }
-    public required string ToolName { get; init; }
-    public required string ServerLabel { get; init; }
-    public string? Arguments { get; init; }
 }

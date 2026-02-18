@@ -1,35 +1,30 @@
-using Azure.AI.Projects;
-using Azure.AI.Projects.OpenAI;
+using Azure.AI.Agents.Persistent;
 using Azure.Core;
+using Azure.Core.Pipeline;
 using Azure.Identity;
-using Microsoft.Agents.AI;
-using Microsoft.Extensions.AI;
-using OpenAI.Responses;
 using System.Runtime.CompilerServices;
 using WebApp.Api.Models;
 
 namespace WebApp.Api.Services;
 
-#pragma warning disable OPENAI001
-
 /// <summary>
-/// Azure AI Foundry agent service using v2 Agents API.
+/// Azure AI Foundry agent service using Classic Foundry (v1 Threads/Runs API).
 /// </summary>
 /// <remarks>
-/// Uses Microsoft.Agents.AI.AzureAI extension methods on AIProjectClient for agent loading,
-/// and direct ProjectResponsesClient for streaming (required for annotations, MCP approvals).
-/// See .github/skills/researching-azure-ai-sdk/SKILL.md for SDK patterns.
+/// Uses PersistentAgentsClient from Azure.AI.Agents.Persistent 1.0.0.
+/// Endpoint format: https://{AIFoundryResourceName}.services.ai.azure.com/api/projects/{ProjectName}
+/// Agent ID format: asst_xxxxxxxxxxxx
+/// Token audience: https://ai.azure.com/
 /// </remarks>
 public class AgentFrameworkService : IDisposable
 {
-    private readonly AIProjectClient _projectClient;
+    private readonly PersistentAgentsClient _agentsClient;
     private readonly string _agentId;
     private readonly ILogger<AgentFrameworkService> _logger;
-    private ChatClientAgent? _cachedAgent;
     private AgentMetadataResponse? _cachedMetadata;
     private readonly SemaphoreSlim _agentLock = new(1, 1);
     private bool _disposed = false;
-    private ResponseTokenUsage? _lastUsage;
+    private (int InputTokens, int OutputTokens, int TotalTokens)? _lastUsage;
 
     public AgentFrameworkService(
         IConfiguration configuration,
@@ -44,8 +39,8 @@ public class AgentFrameworkService : IDisposable
             ?? throw new InvalidOperationException("AI_AGENT_ID is not configured");
 
         _logger.LogDebug(
-            "Initializing AgentFrameworkService: endpoint={Endpoint}, agentId={AgentId}", 
-            endpoint, 
+            "Initializing AgentFrameworkService: endpoint={Endpoint}, agentId={AgentId}",
+            endpoint,
             _agentId);
 
         TokenCredential credential;
@@ -65,57 +60,287 @@ public class AgentFrameworkService : IDisposable
             credential = new ManagedIdentityCredential();
         }
 
-        _projectClient = new AIProjectClient(new Uri(endpoint), credential);
-        _logger.LogInformation("AIProjectClient initialized successfully");
+        // endpoint format: https://{AIFoundryResourceName}.services.ai.azure.com/api/projects/{ProjectName}
+        _agentsClient = new PersistentAgentsClient(endpoint, credential);
+        _logger.LogInformation("PersistentAgentsClient initialized with endpoint: {Endpoint}", endpoint);
     }
 
     /// <summary>
-    /// Get agent via Microsoft Agent Framework extension methods.
-    /// Uses AIProjectClient.GetAIAgentAsync() which wraps v2 Agents API.
+    /// Create a new thread for the agent conversation (Classic Foundry v1).
+    /// Returns the thread ID to be used as the conversation identifier.
     /// </summary>
-    private async Task<ChatClientAgent> GetAgentAsync(CancellationToken cancellationToken = default)
+    public async Task<string> CreateConversationAsync(string? firstMessage = null, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        if (_cachedAgent != null)
-            return _cachedAgent;
+        try
+        {
+            _logger.LogInformation("Creating new agent thread");
+
+            PersistentAgentThread thread = await _agentsClient.Threads.CreateThreadAsync(cancellationToken: cancellationToken);
+
+            _logger.LogInformation("Created thread: {ThreadId}", thread.Id);
+            return thread.Id;
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogWarning("Thread creation was cancelled");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to create thread");
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Streams agent response for a message using Threads/Runs API (Classic Foundry v1).
+    /// Adds a user message to the thread then streams a run against the agent.
+    /// </summary>
+    public async IAsyncEnumerable<StreamChunk> StreamMessageAsync(
+        string threadId,
+        string message,
+        List<string>? imageDataUris = null,
+        List<FileAttachment>? fileDataUris = null,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        _logger.LogInformation(
+            "Streaming message to thread: {ThreadId}, ImageCount: {ImageCount}, FileCount: {FileCount}",
+            threadId,
+            imageDataUris?.Count ?? 0,
+            fileDataUris?.Count ?? 0);
+
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            _logger.LogWarning("Attempted to stream empty message to thread {ThreadId}", threadId);
+            throw new ArgumentException("Message cannot be null or whitespace", nameof(message));
+        }
+
+        // Build message content with optional text file attachments inlined
+        var fullMessage = BuildMessageContent(message, fileDataUris);
+
+        // Add user message to thread
+        await _agentsClient.Messages.CreateMessageAsync(
+            threadId,
+            MessageRole.User,
+            fullMessage,
+            cancellationToken: cancellationToken);
+
+        _logger.LogDebug("Added user message to thread {ThreadId}", threadId);
+
+        // Stream the run
+        var streamingResponse = _agentsClient.Runs.CreateRunStreamingAsync(
+            threadId,
+            _agentId,
+            cancellationToken: cancellationToken);
+
+        int inputTokens = 0, outputTokens = 0, totalTokens = 0;
+
+        await foreach (StreamingUpdate update in streamingResponse.WithCancellation(cancellationToken))
+        {
+            if (update is MessageContentUpdate contentUpdate
+                && !string.IsNullOrEmpty(contentUpdate.Text))
+            {
+                yield return StreamChunk.Text(contentUpdate.Text);
+            }
+            else if (update is RunUpdate runUpdate && update.UpdateKind == StreamingUpdateReason.RunCompleted)
+            {
+                var run = runUpdate.Value;
+                if (run.Usage != null)
+                {
+                    inputTokens = (int)run.Usage.PromptTokens;
+                    outputTokens = (int)run.Usage.CompletionTokens;
+                    totalTokens = (int)run.Usage.TotalTokens;
+                    _lastUsage = (inputTokens, outputTokens, totalTokens);
+                    _logger.LogDebug(
+                        "Run completed: input={Input}, output={Output}, total={Total}",
+                        inputTokens, outputTokens, totalTokens);
+                }
+            }
+            else if (update is RunUpdate failedRunUpdate && update.UpdateKind == StreamingUpdateReason.RunFailed)
+            {
+                var failedRun = failedRunUpdate.Value;
+                var errorMsg = failedRun.LastError?.Message ?? "Run failed with unknown error";
+                _logger.LogError("Run failed for thread {ThreadId}: {Error}", threadId, errorMsg);
+                throw new InvalidOperationException($"Agent run failed: {errorMsg}");
+            }
+        }
+
+        // Extract annotations from the last assistant message
+        var annotations = await ExtractAnnotationsFromLastMessageAsync(threadId, cancellationToken);
+        if (annotations.Count > 0)
+        {
+            _logger.LogInformation("Extracted {Count} annotations from last message", annotations.Count);
+            yield return StreamChunk.WithAnnotations(annotations);
+        }
+
+        _logger.LogInformation("Completed streaming for thread: {ThreadId}", threadId);
+    }
+
+    /// <summary>
+    /// Build the message content string, inlining any text file attachments.
+    /// Images are not included (v1 Assistants API doesn't support vision in the same way).
+    /// </summary>
+    private static string BuildMessageContent(string message, List<FileAttachment>? fileAttachments)
+    {
+        if (fileAttachments == null || fileAttachments.Count == 0)
+            return message;
+
+        var sb = new System.Text.StringBuilder(message);
+
+        foreach (var file in fileAttachments)
+        {
+            var dataUri = file.DataUri;
+            var commaIndex = dataUri.IndexOf(',');
+            if (commaIndex < 0) continue;
+
+            var base64Data = dataUri[(commaIndex + 1)..];
+            try
+            {
+                var bytes = Convert.FromBase64String(base64Data);
+                var textContent = System.Text.Encoding.UTF8.GetString(bytes);
+                sb.Append($"\n\n--- Content of {file.FileName} ---\n{textContent}\n--- End of {file.FileName} ---\n");
+            }
+            catch (FormatException)
+            {
+                // skip invalid attachments
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Extracts annotation information from the last assistant message in the thread (v1).
+    /// </summary>
+    private async Task<List<AnnotationInfo>> ExtractAnnotationsFromLastMessageAsync(
+        string threadId,
+        CancellationToken cancellationToken)
+    {
+        var annotations = new List<AnnotationInfo>();
+
+        try
+        {
+            // Get the last assistant message from the thread
+            Azure.AsyncPageable<PersistentThreadMessage> messagePages
+                = _agentsClient.Messages.GetMessagesAsync(
+                    threadId,
+                    order: ListSortOrder.Descending,
+                    cancellationToken: cancellationToken);
+
+            PersistentThreadMessage? lastMessage = null;
+            await foreach (var msg in messagePages)
+            {
+                lastMessage = msg;
+                break; // only the first (most recent)
+            }
+
+            if (lastMessage == null || lastMessage.Role != MessageRole.Agent)
+                return annotations;
+
+            foreach (var content in lastMessage.ContentItems)
+            {
+                if (content is not MessageTextContent textContent)
+                    continue;
+
+                foreach (var annotation in textContent.Annotations)
+                {
+                    AnnotationInfo? info = annotation switch
+                    {
+                        MessageTextFileCitationAnnotation fileCitation => new AnnotationInfo
+                        {
+                            Type = "file_citation",
+                            Label = fileCitation.FileId ?? "File",
+                            FileId = fileCitation.FileId,
+                            StartIndex = fileCitation.StartIndex,
+                            EndIndex = fileCitation.EndIndex,
+                            Quote = fileCitation.Quote
+                        },
+                        MessageTextFilePathAnnotation filePath => new AnnotationInfo
+                        {
+                            Type = "file_path",
+                            Label = "Generated File",
+                            FileId = filePath.FileId,
+                            StartIndex = filePath.StartIndex,
+                            EndIndex = filePath.EndIndex
+                        },
+                        MessageTextUriCitationAnnotation urlCitation => new AnnotationInfo
+                        {
+                            Type = "uri_citation",
+                            Label = urlCitation.UriCitation?.Title ?? urlCitation.UriCitation?.Uri?.ToString() ?? "Source",
+                            Url = urlCitation.UriCitation?.Uri?.ToString(),
+                            StartIndex = urlCitation.StartIndex,
+                            EndIndex = urlCitation.EndIndex
+                        },
+                        _ => null
+                    };
+
+                    if (info != null)
+                        annotations.Add(info);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to extract annotations from thread {ThreadId}", threadId);
+        }
+
+        return annotations;
+    }
+
+    /// <summary>
+    /// Get the agent metadata (name, description, etc.) for display in UI.
+    /// Uses PersistentAgentsClient.GetAgentAsync() (Classic Foundry v1).
+    /// </summary>
+    public async Task<AgentMetadataResponse> GetAgentMetadataAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_cachedMetadata != null)
+            return _cachedMetadata;
 
         await _agentLock.WaitAsync(cancellationToken);
         try
         {
-            if (_cachedAgent != null)
-                return _cachedAgent;
+            if (_cachedMetadata != null)
+                return _cachedMetadata;
 
-            _logger.LogInformation("Loading agent via Agent Framework: {AgentId}", _agentId);
+            _logger.LogInformation("Loading agent metadata: {AgentId}", _agentId);
 
-            // Use Microsoft.Agents.AI.AzureAI extension method - handles v2 Agents API internally
-            _cachedAgent = await _projectClient.GetAIAgentAsync(
-                name: _agentId,
-                cancellationToken: cancellationToken);
+            PersistentAgent agent = await _agentsClient.Administration.GetAgentAsync(_agentId, cancellationToken);
 
-            // Get the AgentVersion from the cached agent for metadata
-            var agentVersion = _cachedAgent.GetService<AgentVersion>();
-            var definition = agentVersion?.Definition as PromptAgentDefinition;
-            
-            _logger.LogInformation(
-                "Loaded agent: name={AgentName}, model={Model}, version={Version}", 
-                agentVersion?.Name ?? _agentId,
-                definition?.Model ?? "unknown",
-                agentVersion?.Version ?? "latest");
+            // Convert IReadOnlyDictionary<string,string> metadata to Dictionary
+            Dictionary<string, string>? metadata = agent.Metadata?.Count > 0
+                ? new Dictionary<string, string>(agent.Metadata)
+                : null;
 
-            // Log StructuredInputs at debug level for troubleshooting
-            if (definition?.StructuredInputs != null && definition.StructuredInputs.Count > 0)
+            List<string>? starterPrompts = ParseStarterPrompts(metadata);
+
+            _cachedMetadata = new AgentMetadataResponse
             {
-                _logger.LogDebug("Agent has {Count} StructuredInputs: {Keys}", 
-                    definition.StructuredInputs.Count, 
-                    string.Join(", ", definition.StructuredInputs.Keys));
-            }
+                Id = _agentId,
+                Object = "agent",
+                CreatedAt = agent.CreatedAt.ToUnixTimeSeconds(),
+                Name = agent.Name ?? "AI Assistant",
+                Description = agent.Description,
+                Model = agent.Model ?? string.Empty,
+                Instructions = agent.Instructions ?? string.Empty,
+                Metadata = metadata,
+                StarterPrompts = starterPrompts
+            };
 
-            return _cachedAgent;
+            _logger.LogInformation(
+                "Loaded agent metadata: name={Name}, model={Model}",
+                agent.Name, agent.Model);
+
+            return _cachedMetadata;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to load agent: {AgentId}", _agentId);
+            _logger.LogError(ex, "Failed to load agent metadata: {AgentId}", _agentId);
             throw;
         }
         finally
@@ -125,569 +350,22 @@ public class AgentFrameworkService : IDisposable
     }
 
     /// <summary>
-    /// Streams agent response for a message using ProjectResponsesClient (Responses API).
-    /// Returns StreamChunk objects containing text deltas, annotations, or MCP approval requests.
-    /// </summary>
-    /// <remarks>
-    /// Uses direct ProjectResponsesClient instead of IChatClient because we need access to:
-    /// - McpToolCallApprovalRequestItem for MCP approval flows
-    /// - FileSearchCallResponseItem for file search quotes  
-    /// - MessageResponseItem.OutputTextAnnotations for citations
-    /// The IChatClient abstraction doesn't expose these specialized response types.
-    /// </remarks>
-    public async IAsyncEnumerable<StreamChunk> StreamMessageAsync(
-        string conversationId,
-        string message,
-        List<string>? imageDataUris = null,
-        List<FileAttachment>? fileDataUris = null,
-        string? previousResponseId = null,
-        McpApprovalResponse? mcpApproval = null,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
-        _logger.LogInformation(
-            "Streaming message to conversation: {ConversationId}, ImageCount: {ImageCount}, FileCount: {FileCount}, HasApproval: {HasApproval}",
-            conversationId,
-            imageDataUris?.Count ?? 0,
-            fileDataUris?.Count ?? 0,
-            mcpApproval != null);
-
-        // Get ProjectResponsesClient for the agent and conversation
-        ProjectResponsesClient responsesClient
-            = _projectClient.OpenAI.GetProjectResponsesClientForAgent(
-                new AgentReference(_agentId), 
-                conversationId);
-
-        CreateResponseOptions options = new() { StreamingEnabled = true };
-
-        // If continuing from MCP approval, link to previous response
-        if (!string.IsNullOrEmpty(previousResponseId) && mcpApproval != null)
-        {
-            options.PreviousResponseId = previousResponseId;
-            options.InputItems.Add(ResponseItem.CreateMcpApprovalResponseItem(
-                mcpApproval.ApprovalRequestId,
-                mcpApproval.Approved));
-            
-            _logger.LogInformation(
-                "Resuming with MCP approval: RequestId={RequestId}, Approved={Approved}",
-                mcpApproval.ApprovalRequestId,
-                mcpApproval.Approved);
-        }
-        else
-        {
-            if (string.IsNullOrWhiteSpace(message))
-            {
-                _logger.LogWarning("Attempted to stream empty message to conversation {ConversationId}", conversationId);
-                throw new ArgumentException("Message cannot be null or whitespace", nameof(message));
-            }
-
-            // Build user message with optional images and files
-            ResponseItem userMessage = BuildUserMessage(message, imageDataUris, fileDataUris);
-            options.InputItems.Add(userMessage);
-        }
-
-        // Dictionary to collect file search results for quote extraction
-        var fileSearchQuotes = new Dictionary<string, string>();
-
-        await foreach (StreamingResponseUpdate update
-            in responsesClient.CreateResponseStreamingAsync(
-                options: options,
-                cancellationToken: cancellationToken))
-        {
-            if (update is StreamingResponseOutputTextDeltaUpdate deltaUpdate)
-            {
-                yield return StreamChunk.Text(deltaUpdate.Delta);
-            }
-            else if (update is StreamingResponseOutputItemDoneUpdate itemDoneUpdate)
-            {
-                // Check for MCP tool approval request
-                if (itemDoneUpdate.Item is McpToolCallApprovalRequestItem mcpApprovalItem)
-                {
-                    _logger.LogInformation(
-                        "MCP tool approval requested: Id={Id}, Tool={Tool}, Server={Server}",
-                        mcpApprovalItem.Id,
-                        mcpApprovalItem.ToolName,
-                        mcpApprovalItem.ServerLabel);
-                    
-                    // Parse tool arguments from BinaryData to string (JSON)
-                    string? argumentsJson = mcpApprovalItem.ToolArguments?.ToString();
-                    
-                    yield return StreamChunk.McpApproval(new McpApprovalRequest
-                    {
-                        Id = mcpApprovalItem.Id,
-                        ToolName = mcpApprovalItem.ToolName ?? "Unknown tool",
-                        ServerLabel = mcpApprovalItem.ServerLabel ?? "MCP Server",
-                        Arguments = argumentsJson
-                    });
-                    continue;
-                }
-                
-                // Capture file search results for quote extraction
-                if (itemDoneUpdate.Item is FileSearchCallResponseItem fileSearchItem)
-                {
-                    foreach (var result in fileSearchItem.Results)
-                    {
-                        if (!string.IsNullOrEmpty(result.FileId) && !string.IsNullOrEmpty(result.Text))
-                        {
-                            fileSearchQuotes[result.FileId] = result.Text;
-                            _logger.LogDebug(
-                                "Captured file search quote for FileId={FileId}, QuoteLength={Length}", 
-                                result.FileId, 
-                                result.Text.Length);
-                        }
-                    }
-                    continue;
-                }
-                
-                // Extract annotations/citations from completed output items
-                var annotations = ExtractAnnotations(itemDoneUpdate.Item, fileSearchQuotes);
-                if (annotations.Count > 0)
-                {
-                    _logger.LogInformation("Extracted {Count} annotations from response", annotations.Count);
-                    yield return StreamChunk.WithAnnotations(annotations);
-                }
-            }
-            else if (update is StreamingResponseCompletedUpdate completedUpdate)
-            {
-                _lastUsage = completedUpdate.Response.Usage;
-            }
-            else if (update is StreamingResponseErrorUpdate errorUpdate)
-            {
-                _logger.LogError("Stream error: {Error}", errorUpdate.Message);
-                throw new InvalidOperationException($"Stream error: {errorUpdate.Message}");
-            }
-        }
-
-        _logger.LogInformation("Completed streaming for conversation: {ConversationId}", conversationId);
-    }
-
-    /// <summary>
-    /// Supported image MIME types for vision capabilities.
-    /// </summary>
-    private static readonly HashSet<string> AllowedImageTypes = 
-        ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"];
-
-    /// <summary>
-    /// Supported document MIME types for file input.
-    /// Note: Office documents (docx, pptx, xlsx) are NOT supported - they cannot be parsed.
-    /// </summary>
-    private static readonly HashSet<string> AllowedDocumentTypes = 
-        [
-            "application/pdf",
-            "text/plain",
-            "text/markdown",
-            "text/csv",
-            "application/json",
-            "text/html",
-            "application/xml",
-            "text/xml"
-        ];
-
-    /// <summary>
-    /// Text-based document MIME types that should be inlined as text rather than sent as file input.
-    /// The Responses API only supports PDF for CreateInputFilePart.
-    /// </summary>
-    private static readonly HashSet<string> TextBasedDocumentTypes = 
-        [
-            "text/plain",
-            "text/markdown",
-            "text/csv",
-            "application/json",
-            "text/html",
-            "application/xml",
-            "text/xml"
-        ];
-
-    /// <summary>
-    /// MIME types that can be sent as file input (only PDF is currently supported by Responses API).
-    /// </summary>
-    private static readonly HashSet<string> FileInputTypes = 
-        [
-            "application/pdf"
-        ];
-
-    /// <summary>
-    /// Maximum number of images per message.
-    /// </summary>
-    private const int MaxImageCount = 5;
-
-    /// <summary>
-    /// Maximum number of files per message.
-    /// </summary>
-    private const int MaxFileCount = 10;
-
-    /// <summary>
-    /// Maximum size per image in bytes (5MB).
-    /// </summary>
-    private const long MaxImageSizeBytes = 5 * 1024 * 1024;
-
-    /// <summary>
-    /// Maximum size per document file in bytes (20MB).
-    /// </summary>
-    private const long MaxFileSizeBytes = 20 * 1024 * 1024;
-
-    /// <summary>
-    /// Builds a ResponseItem for the user message with optional image and file attachments.
-    /// Validates count, size, MIME type, and Base64 format for both images and documents.
-    /// </summary>
-    private static ResponseItem BuildUserMessage(
-        string message, 
-        List<string>? imageDataUris,
-        List<FileAttachment>? fileDataUris = null)
-    {
-        if ((imageDataUris == null || imageDataUris.Count == 0) && 
-            (fileDataUris == null || fileDataUris.Count == 0))
-        {
-            return ResponseItem.CreateUserMessageItem(message);
-        }
-
-        var contentParts = new List<ResponseContentPart>
-        {
-            ResponseContentPart.CreateInputTextPart(message)
-        };
-
-        var errors = new List<string>();
-
-        // Process images
-        if (imageDataUris != null && imageDataUris.Count > 0)
-        {
-            // Enforce maximum image count
-            if (imageDataUris.Count > MaxImageCount)
-            {
-                throw new ArgumentException(
-                    $"Invalid image attachments: Too many images ({imageDataUris.Count}), maximum {MaxImageCount} allowed");
-            }
-
-            for (int i = 0; i < imageDataUris.Count; i++)
-            {
-                var dataUri = imageDataUris[i];
-                
-                // Validate data URI format
-                if (!dataUri.StartsWith("data:"))
-                {
-                    errors.Add($"Image {i + 1}: Invalid format (must be data URI)");
-                    continue;
-                }
-
-                var semiIndex = dataUri.IndexOf(';');
-                var commaIndex = dataUri.IndexOf(',');
-                
-                if (semiIndex < 0 || commaIndex < 0 || commaIndex < semiIndex)
-                {
-                    errors.Add($"Image {i + 1}: Malformed data URI");
-                    continue;
-                }
-
-                // Extract and validate MIME type
-                var mediaType = dataUri[5..semiIndex].ToLowerInvariant();
-                if (!AllowedImageTypes.Contains(mediaType))
-                {
-                    errors.Add($"Image {i + 1}: Unsupported type '{mediaType}'. Allowed: PNG, JPEG, GIF, WebP");
-                    continue;
-                }
-
-                // Validate Base64 and decode
-                var base64Data = dataUri[(commaIndex + 1)..];
-                try
-                {
-                    var bytes = Convert.FromBase64String(base64Data);
-                    
-                    // Enforce size limit
-                    if (bytes.Length > MaxImageSizeBytes)
-                    {
-                        var sizeMB = bytes.Length / (1024.0 * 1024.0);
-                        errors.Add($"Image {i + 1}: Size {sizeMB:F1}MB exceeds maximum 5MB");
-                        continue;
-                    }
-                    
-                    contentParts.Add(ResponseContentPart.CreateInputImagePart(
-                        BinaryData.FromBytes(bytes),
-                        mediaType));
-                }
-                catch (FormatException)
-                {
-                    errors.Add($"Image {i + 1}: Invalid Base64 encoding");
-                }
-            }
-        }
-
-        // Process file attachments
-        if (fileDataUris != null && fileDataUris.Count > 0)
-        {
-            // Enforce maximum file count
-            if (fileDataUris.Count > MaxFileCount)
-            {
-                throw new ArgumentException(
-                    $"Invalid file attachments: Too many files ({fileDataUris.Count}), maximum {MaxFileCount} allowed");
-            }
-
-            for (int i = 0; i < fileDataUris.Count; i++)
-            {
-                var file = fileDataUris[i];
-                var dataUri = file.DataUri;
-                
-                // Validate data URI format
-                if (!dataUri.StartsWith("data:"))
-                {
-                    errors.Add($"File {i + 1} ({file.FileName}): Invalid format (must be data URI)");
-                    continue;
-                }
-
-                var semiIndex = dataUri.IndexOf(';');
-                var commaIndex = dataUri.IndexOf(',');
-                
-                if (semiIndex < 0 || commaIndex < 0 || commaIndex < semiIndex)
-                {
-                    errors.Add($"File {i + 1} ({file.FileName}): Malformed data URI");
-                    continue;
-                }
-
-                // Extract and validate MIME type
-                var mediaType = dataUri[5..semiIndex].ToLowerInvariant();
-                if (!AllowedDocumentTypes.Contains(mediaType))
-                {
-                    errors.Add($"File {i + 1} ({file.FileName}): Unsupported type '{mediaType}'");
-                    continue;
-                }
-
-                // Verify MIME type matches what was declared
-                if (!string.Equals(mediaType, file.MimeType.ToLowerInvariant(), StringComparison.OrdinalIgnoreCase))
-                {
-                    errors.Add($"File {i + 1} ({file.FileName}): MIME type mismatch (declared: {file.MimeType}, detected: {mediaType})");
-                    continue;
-                }
-
-                // Validate Base64 and decode
-                var base64Data = dataUri[(commaIndex + 1)..];
-                try
-                {
-                    var bytes = Convert.FromBase64String(base64Data);
-                    
-                    // Enforce size limit
-                    if (bytes.Length > MaxFileSizeBytes)
-                    {
-                        var sizeMB = bytes.Length / (1024.0 * 1024.0);
-                        errors.Add($"File {i + 1} ({file.FileName}): Size {sizeMB:F1}MB exceeds maximum 20MB");
-                        continue;
-                    }
-                    
-                    // Handle text-based files by inlining their content
-                    // The Responses API only supports PDF for CreateInputFilePart
-                    if (TextBasedDocumentTypes.Contains(mediaType))
-                    {
-                        // Decode text content and add as inline text with filename context
-                        var textContent = System.Text.Encoding.UTF8.GetString(bytes);
-                        var inlineText = $"\n\n--- Content of {file.FileName} ---\n{textContent}\n--- End of {file.FileName} ---\n";
-                        contentParts.Add(ResponseContentPart.CreateInputTextPart(inlineText));
-                    }
-                    else if (FileInputTypes.Contains(mediaType))
-                    {
-                        // PDF files can be sent as file input
-                        contentParts.Add(ResponseContentPart.CreateInputFilePart(
-                            BinaryData.FromBytes(bytes),
-                            mediaType,
-                            file.FileName));
-                    }
-                }
-                catch (FormatException)
-                {
-                    errors.Add($"File {i + 1} ({file.FileName}): Invalid Base64 encoding");
-                }
-            }
-        }
-
-        if (errors.Count > 0)
-        {
-            throw new ArgumentException($"Invalid attachments: {string.Join("; ", errors)}");
-        }
-
-        return ResponseItem.CreateUserMessageItem(contentParts);
-    }
-
-    /// <summary>
-    /// Extracts annotation information from a completed response item.
-    /// </summary>
-    private List<AnnotationInfo> ExtractAnnotations(
-        ResponseItem? item, 
-        Dictionary<string, string>? fileSearchQuotes = null)
-    {
-        var annotations = new List<AnnotationInfo>();
-        
-        if (item is not MessageResponseItem messageItem)
-            return annotations;
-
-        foreach (var content in messageItem.Content)
-        {
-            if (content.OutputTextAnnotations == null) continue;
-            
-            foreach (var annotation in content.OutputTextAnnotations)
-            {
-                var annotationInfo = annotation switch
-                {
-                    UriCitationMessageAnnotation uriAnnotation => new AnnotationInfo
-                    {
-                        Type = "uri_citation",
-                        Label = uriAnnotation.Title ?? "Source",
-                        Url = uriAnnotation.Uri?.ToString(),
-                        StartIndex = uriAnnotation.StartIndex,
-                        EndIndex = uriAnnotation.EndIndex
-                    },
-                    
-                    FileCitationMessageAnnotation fileCitation => new AnnotationInfo
-                    {
-                        Type = "file_citation",
-                        Label = fileCitation.Filename ?? fileCitation.FileId ?? "File",
-                        FileId = fileCitation.FileId,
-                        StartIndex = fileCitation.Index,
-                        EndIndex = fileCitation.Index,
-                        Quote = fileSearchQuotes?.TryGetValue(fileCitation.FileId ?? string.Empty, out var quote) == true 
-                            ? quote : null
-                    },
-                    
-                    FilePathMessageAnnotation filePath => new AnnotationInfo
-                    {
-                        Type = "file_path",
-                        Label = "Generated File",
-                        FileId = filePath.FileId,
-                        StartIndex = filePath.Index,
-                        EndIndex = filePath.Index
-                    },
-                    
-                    ContainerFileCitationMessageAnnotation containerCitation => new AnnotationInfo
-                    {
-                        Type = "container_file_citation",
-                        Label = containerCitation.Filename ?? "Container File",
-                        FileId = containerCitation.FileId,
-                        StartIndex = containerCitation.StartIndex,
-                        EndIndex = containerCitation.EndIndex,
-                        Quote = fileSearchQuotes?.TryGetValue(containerCitation.FileId, out var containerQuote) == true 
-                            ? containerQuote : null
-                    },
-                    
-                    _ => null
-                };
-                
-                if (annotationInfo != null)
-                    annotations.Add(annotationInfo);
-            }
-        }
-
-        return annotations;
-    }
-
-    /// <summary>
-    /// Create a new conversation for the agent.
-    /// Uses ProjectConversation from Azure.AI.Projects for server-managed state.
-    /// </summary>
-    public async Task<string> CreateConversationAsync(string? firstMessage = null, CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
-        try
-        {
-            _logger.LogInformation("Creating new conversation");
-            
-            ProjectConversationCreationOptions conversationOptions = new();
-
-            if (!string.IsNullOrEmpty(firstMessage))
-            {
-                // Store title in metadata (truncate to 50 chars)
-                var title = firstMessage.Length > 50 
-                    ? firstMessage[..50] + "..."
-                    : firstMessage;
-                conversationOptions.Metadata["title"] = title;
-            }
-
-            ProjectConversation conversation
-                = await _projectClient.OpenAI.Conversations.CreateProjectConversationAsync(
-                    conversationOptions,
-                    cancellationToken);
-
-            _logger.LogInformation(
-                "Created conversation: {ConversationId}", 
-                conversation.Id);
-            return conversation.Id;
-        }
-        catch (OperationCanceledException)
-        {
-            _logger.LogWarning("Conversation creation was cancelled");
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to create conversation");
-            throw;
-        }
-    }
-
-    /// <summary>
-    /// Get the agent metadata (name, description, etc.) for display in UI.
-    /// Uses Agent Framework's ChatClientAgent which provides access to AgentVersion.
-    /// </summary>
-    public async Task<AgentMetadataResponse> GetAgentMetadataAsync(CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
-        // Ensure agent is loaded via Agent Framework
-        var agent = await GetAgentAsync(cancellationToken);
-
-        if (_cachedMetadata != null)
-            return _cachedMetadata;
-
-        // Get AgentVersion from the ChatClientAgent's services
-        var agentVersion = agent.GetService<AgentVersion>();
-        if (agentVersion == null)
-            throw new InvalidOperationException("Agent version not available from ChatClientAgent");
-
-        var definition = agentVersion.Definition as PromptAgentDefinition;
-        var metadata = agentVersion.Metadata?.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
-
-        // Log metadata keys at debug level for troubleshooting
-        if (metadata != null && metadata.Count > 0)
-        {
-            _logger.LogDebug("Agent metadata keys: {Keys}", string.Join(", ", metadata.Keys));
-        }
-
-        // Parse starter prompts from metadata
-        List<string>? starterPrompts = ParseStarterPrompts(metadata);
-
-        _cachedMetadata = new AgentMetadataResponse
-        {
-            Id = _agentId,
-            Object = "agent",
-            CreatedAt = agentVersion.CreatedAt.ToUnixTimeSeconds(),
-            Name = agentVersion.Name ?? "AI Assistant",
-            Description = agentVersion.Description,
-            Model = definition?.Model ?? string.Empty,
-            Instructions = definition?.Instructions ?? string.Empty,
-            Metadata = metadata,
-            StarterPrompts = starterPrompts
-        };
-
-        return _cachedMetadata;
-    }
-
-    /// <summary>
     /// Parse starter prompts from agent metadata.
     /// Azure AI Foundry stores starter prompts as newline-separated text in the "starterPrompts" metadata key.
-    /// Example: "How's the weather?\nIs your fridge running?\nTell me a joke"
     /// </summary>
     private List<string>? ParseStarterPrompts(Dictionary<string, string>? metadata)
     {
         if (metadata == null)
             return null;
 
-        // Azure AI Foundry uses camelCase "starterPrompts" key with newline-separated values
         if (!metadata.TryGetValue("starterPrompts", out var starterPromptsValue))
             return null;
 
         if (string.IsNullOrWhiteSpace(starterPromptsValue))
             return null;
 
-        // Split by newlines and filter out empty entries
         var prompts = starterPromptsValue
-            .Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries)
+            .Split(['\n', '\r'], StringSplitOptions.RemoveEmptyEntries)
             .Select(p => p.Trim())
             .Where(p => !string.IsNullOrEmpty(p))
             .ToList();
@@ -708,16 +386,14 @@ public class AgentFrameworkService : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var agent = await GetAgentAsync(cancellationToken);
-        var agentVersion = agent.GetService<AgentVersion>();
-        return agentVersion?.Name ?? _agentId;
+        var metadata = await GetAgentMetadataAsync(cancellationToken);
+        return metadata.Name ?? _agentId;
     }
 
     /// <summary>
     /// Get token usage from the last streaming response.
     /// </summary>
-    public (int InputTokens, int OutputTokens, int TotalTokens)? GetLastUsage() =>
-        _lastUsage is null ? null : (_lastUsage.InputTokenCount, _lastUsage.OutputTokenCount, _lastUsage.TotalTokenCount);
+    public (int InputTokens, int OutputTokens, int TotalTokens)? GetLastUsage() => _lastUsage;
 
     public void Dispose()
     {

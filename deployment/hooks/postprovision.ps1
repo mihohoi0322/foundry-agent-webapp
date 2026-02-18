@@ -61,9 +61,10 @@ if ($webIdentityPrincipalId -and $aiFoundryResourceGroup -and $aiFoundryResource
     $scope = "/subscriptions/$subscriptionId/resourceGroups/$aiFoundryResourceGroup/providers/Microsoft.CognitiveServices/accounts/$aiFoundryResourceName"
     
     # Check if role assignment already exists
+    # Azure AI User role grants data actions required for PersistentAgentsClient (audience: https://ai.azure.com/)
     $existingAssignment = az role assignment list `
         --assignee $webIdentityPrincipalId `
-        --role "Cognitive Services User" `
+        --role "Azure AI User" `
         --scope $scope 2>$null | ConvertFrom-Json
     
     if ($existingAssignment -and $existingAssignment.Count -gt 0) {
@@ -72,7 +73,7 @@ if ($webIdentityPrincipalId -and $aiFoundryResourceGroup -and $aiFoundryResource
         az role assignment create `
             --assignee-object-id $webIdentityPrincipalId `
             --assignee-principal-type ServicePrincipal `
-            --role "Cognitive Services User" `
+            --role "Azure AI User" `
             --scope $scope | Out-Null
         
         if ($LASTEXITCODE -eq 0) {
@@ -88,6 +89,54 @@ if ($webIdentityPrincipalId -and $aiFoundryResourceGroup -and $aiFoundryResource
 
 # Open browser
 try { Start-Process $containerAppUrl } catch { }
+
+# Reverse VNet peering: AI Foundry VNet → App VNet
+# (Forward peering app→foundry is created by Bicep; this creates the reverse direction)
+$aiFoundryVnetId = azd env get-value AI_FOUNDRY_VNET_ID 2>$null
+$appVnetId = azd env get-value AZURE_VNET_ID 2>$null
+
+if ($aiFoundryVnetId -and $appVnetId) {
+    Write-Host "Configuring reverse VNet peering (AI Foundry → App)..." -ForegroundColor Cyan
+    
+    # Parse AI Foundry VNet components
+    # Expected format: /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Network/virtualNetworks/{name}
+    $parts = $aiFoundryVnetId -split '/'
+    $foundrySubId = $parts[2]
+    $foundryRg    = $parts[4]
+    $foundryVnet  = $parts[8]
+    $appVnetName  = ($appVnetId -split '/')[-1]
+    
+    $peeringName = "peer-to-$appVnetName"
+    
+    # Check if peering already exists
+    $existing = az network vnet peering show `
+        --name $peeringName `
+        --resource-group $foundryRg `
+        --vnet-name $foundryVnet `
+        --subscription $foundrySubId 2>$null
+    
+    if ($existing) {
+        Write-Host "[OK] Reverse VNet peering already exists" -ForegroundColor Green
+    } else {
+        az network vnet peering create `
+            --name $peeringName `
+            --resource-group $foundryRg `
+            --vnet-name $foundryVnet `
+            --subscription $foundrySubId `
+            --remote-vnet $appVnetId `
+            --allow-vnet-access | Out-Null
+        
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[OK] Reverse VNet peering created: $foundryVnet → $appVnetName" -ForegroundColor Green
+        } else {
+            Write-Host "[WARN] Failed to create reverse VNet peering - you may need to do this manually" -ForegroundColor Yellow
+            Write-Host "  Run: az network vnet peering create --name $peeringName --resource-group $foundryRg --vnet-name $foundryVnet --subscription $foundrySubId --remote-vnet $appVnetId --allow-vnet-access" -ForegroundColor Gray
+        }
+    }
+} elseif ($appVnetId -and -not $aiFoundryVnetId) {
+    Write-Host "[SKIP] Reverse VNet peering - AI_FOUNDRY_VNET_ID not set" -ForegroundColor Yellow
+    Write-Host "  To enable private connectivity: azd env set AI_FOUNDRY_VNET_ID <foundry-vnet-resource-id>" -ForegroundColor Gray
+}
 
 Write-Host "[OK] Post-provision complete. URL: $containerAppUrl" -ForegroundColor Green
 

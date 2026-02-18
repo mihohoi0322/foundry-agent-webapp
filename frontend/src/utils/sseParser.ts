@@ -2,17 +2,17 @@
  * SSE event types from Azure AI Agent streaming API.
  * Contract: Backend sends Server-Sent Events with these event types.
  */
-export type SseEventType = 'conversationId' | 'chunk' | 'annotations' | 'mcpApprovalRequest' | 'usage' | 'done' | 'error';
+export type SseEventType = 'threadId' | 'chunk' | 'annotations' | 'usage' | 'done' | 'error';
 
 export interface SseEvent {
   type: SseEventType;
   data: any;
 }
 
-export interface SseConversationIdEvent extends SseEvent {
-  type: 'conversationId';
+export interface SseThreadIdEvent extends SseEvent {
+  type: 'threadId';
   data: {
-    conversationId: string;
+    threadId: string;
   };
 }
 
